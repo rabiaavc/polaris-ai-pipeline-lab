@@ -75,10 +75,11 @@ def fuse_attributes(attrs: List[Observation]) -> dict:
 
 
 def _peak(kategori, etiket, group):
+    first = min(group, key=lambda o: o.t)
     best = max(group, key=lambda o: o.confidence)
 
     return {
-        "zaman_saniye": round(best.t, 1),
+        "zaman_saniye": round(first.t, 1),
         "kategori": kategori,
         "etiket": etiket,
         "confidence_score": round(float(best.confidence), 4),
