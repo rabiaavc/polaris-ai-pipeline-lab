@@ -1,0 +1,41 @@
+# Model ağırlıkları
+/models/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Video ve test verileri
+*.mp4
+*.mov
+*.m3u8
+*.ts
+*.zip
+
+/data/input/*
+/data/output/*
+!/data/input/.gitkeep
+!/data/output/.gitkeep
+
+# Üretilen sonuçlar
+/outputs/
+/runs/
+/debug/
+results*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Gizli bilgiler
+.env
+.env.*
+!.env.example
+
+# macOS ve editörler
+.DS_Store
+.idea/
+.vscode/

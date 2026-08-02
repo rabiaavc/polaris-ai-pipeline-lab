@@ -1,0 +1,13 @@
+.venv/
+venv/
+debug/
+data/
+__pycache__/
+**/__pycache__/
+*.pyc
+.git/
+.idea/
+.DS_Store
+**/.DS_Store
+README.md
+run_local.py
