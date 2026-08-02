@@ -43,7 +43,8 @@ class OnCamDetectionModule(BaseModule):
     KEMER_LABEL = "emniyet_kemeri"
     SKIP_LABELS = {"normal", "yok"}
 
-    KEMER_IHLAL_MIN_ARDISIK = 2
+    KEMER_IHLAL_ESIK_KARE = 8
+    SAHNE_KOPMA_ESIK_KARE = 4
 
     def __init__(self, detector_path: str, conf: float = 0.25):
         from ultralytics import YOLO
@@ -53,7 +54,34 @@ class OnCamDetectionModule(BaseModule):
 
         self.detector = YOLO(detector_path)
         self.conf = conf
-        self._kemer_ihlal_ardisik = 0
+
+        self._surucu_yok_ardisik = 0
+        self._kemer_yok_ardisik = 0
+        self._ihlal_bu_bolumde_bildirildi = False
+
+        self._dbg_toplam_kare = 0
+        self._dbg_surucu_var_kare = 0
+        self._dbg_kemer_var_kare = 0
+        self._dbg_surucu_ve_kemer_var_kare = 0
+        self._dbg_ihlal_bolum_sayisi = 0
+
+    def debug_summary(self):
+        s = self._dbg_surucu_var_kare
+        k = self._dbg_kemer_var_kare
+        sk = self._dbg_surucu_ve_kemer_var_kare
+        print("=" * 60)
+        print("KEMER TESHIS OZETI (OnCamDetectionModule)")
+        print("=" * 60)
+        print(f"Toplam islenen kare              : {self._dbg_toplam_kare}")
+        print(f"Surucu tespit edilen kare        : {s}")
+        print(f"Kemer nesnesi tespit edilen kare  : {k}")
+        print(f"Surucu VAR + kemer VAR kare       : {sk}")
+        print(f"Raporlanan AYRI ihlal bolumu       : {self._dbg_ihlal_bolum_sayisi}")
+        if s:
+            print(f"-> Surucu varken kemer gorulme orani: {sk / s:.1%}")
+        else:
+            print("-> Surucu hic tespit edilmedi, oran hesaplanamiyor.")
+        print("=" * 60)
 
     def normalize_label(self, label):
         label = normalize_text(label)
@@ -61,6 +89,7 @@ class OnCamDetectionModule(BaseModule):
 
     def run(self, crop, t):
         observations = []
+        self._dbg_toplam_kare += 1
 
         h, w = crop.shape[:2]
         result = self.detector(crop, conf=self.conf, verbose=False)[0]
@@ -113,12 +142,33 @@ class OnCamDetectionModule(BaseModule):
                 if atama["surucu"]:
                     surucu_conf = kutu[4]
 
-        if surucu_conf is not None and not kemer_var:
-            self._kemer_ihlal_ardisik += 1
-        else:
-            self._kemer_ihlal_ardisik = 0
+        if kemer_var:
+            self._dbg_kemer_var_kare += 1
+        if surucu_conf is not None:
+            self._dbg_surucu_var_kare += 1
+            if kemer_var:
+                self._dbg_surucu_ve_kemer_var_kare += 1
 
-        if self._kemer_ihlal_ardisik >= self.KEMER_IHLAL_MIN_ARDISIK:
+        if surucu_conf is not None:
+            self._surucu_yok_ardisik = 0
+
+            if kemer_var:
+                self._kemer_yok_ardisik = 0
+                self._ihlal_bu_bolumde_bildirildi = False
+            else:
+                self._kemer_yok_ardisik += 1
+        else:
+            self._surucu_yok_ardisik += 1
+            if self._surucu_yok_ardisik > self.SAHNE_KOPMA_ESIK_KARE:
+                self._kemer_yok_ardisik = 0
+                self._ihlal_bu_bolumde_bildirildi = False
+
+        if (
+            surucu_conf is not None
+            and not kemer_var
+            and self._kemer_yok_ardisik >= self.KEMER_IHLAL_ESIK_KARE
+            and not self._ihlal_bu_bolumde_bildirildi
+        ):
             observations.append(
                 Observation(
                     kind="event",
@@ -128,5 +178,7 @@ class OnCamDetectionModule(BaseModule):
                     t=t,
                 )
             )
+            self._ihlal_bu_bolumde_bildirildi = True
+            self._dbg_ihlal_bolum_sayisi += 1
 
         return observations
