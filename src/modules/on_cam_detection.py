@@ -21,19 +21,15 @@ class OnCamDetectionModule(BaseModule):
 
     name, region = "on_cam_tespit", "on_cam"
 
-    # Direksiyon tarafı: bu projede sürücü görüntüde SAĞDA görünüyor.
     DIREKSIYON_TARAFI = "sag"
 
     KAT = {
-        # Sürücü eylemleri
         "arkaya_bakma": "sofor_eylemi",
         "esneme": "sofor_eylemi",
         "etrafa_bakinma": "sofor_eylemi",
         "sigara_icme": "sofor_eylemi",
         "su_icme": "sofor_eylemi",
         "telefonla_konusma": "sofor_eylemi",
-
-        # Nesneler
         "teknocan": "nesneler",
         "bilgisayar": "nesneler",
     }
@@ -43,10 +39,11 @@ class OnCamDetectionModule(BaseModule):
         "sola_bakma": "etrafa_bakinma",
     }
 
-    # Bu etiketler doğrudan JSON'a yazılmaz; özel işlenir veya atlanır.
     YUZ_LABEL = "yolcu_yuzu"
     KEMER_LABEL = "emniyet_kemeri"
     SKIP_LABELS = {"normal", "yok"}
+
+    KEMER_IHLAL_MIN_ARDISIK = 2
 
     def __init__(self, detector_path: str, conf: float = 0.25):
         from ultralytics import YOLO
@@ -56,6 +53,7 @@ class OnCamDetectionModule(BaseModule):
 
         self.detector = YOLO(detector_path)
         self.conf = conf
+        self._kemer_ihlal_ardisik = 0
 
     def normalize_label(self, label):
         label = normalize_text(label)
@@ -67,20 +65,18 @@ class OnCamDetectionModule(BaseModule):
         h, w = crop.shape[:2]
         result = self.detector(crop, conf=self.conf, verbose=False)[0]
 
-        yuz_kutulari = []   # (x1,y1,x2,y2,conf) - yolcu_yuzu kutuları (crop koordinatı)
-        kemer_var = False   # bu karede emniyet_kemeri (takılı) tespit edildi mi
+        yuz_kutulari = []
+        kemer_var = False
 
         for box in result.boxes:
             raw_label = get_model_name(self.detector, int(box.cls))
             label = self.normalize_label(raw_label)
             conf = float(box.conf)
 
-
             if label == self.YUZ_LABEL:
                 x1, y1, x2, y2 = map(float, box.xyxy[0])
                 yuz_kutulari.append((x1, y1, x2, y2, conf))
                 continue
-
 
             if label == self.KEMER_LABEL:
                 kemer_var = True
@@ -88,7 +84,6 @@ class OnCamDetectionModule(BaseModule):
 
             if label in self.SKIP_LABELS:
                 continue
-
 
             kategori = self.KAT.get(label)
             if kategori is None:
@@ -98,12 +93,13 @@ class OnCamDetectionModule(BaseModule):
                 Observation(kind="event", key=kategori, value=label, confidence=conf, t=t)
             )
 
-        # --- yolcu_yuzu kutularını geometriyle koltuklara atama işlemi ---
         surucu_conf = None
         if yuz_kutulari:
-            atamalar = assign_seats(yuz_kutulari, frame_w=w, direksiyon_tarafi=self.DIREKSIYON_TARAFI)
+            atamalar = assign_seats(
+                yuz_kutulari, frame_w=w, frame_h=h,
+                direksiyon_tarafi=self.DIREKSIYON_TARAFI,
+            )
             for kutu, atama in zip(yuz_kutulari, atamalar):
-                # koltuk None -> semaya sigmadi (3+ arka aday), raporlama
                 if atama["koltuk"] is not None:
                     observations.append(
                         Observation(
@@ -117,8 +113,12 @@ class OnCamDetectionModule(BaseModule):
                 if atama["surucu"]:
                     surucu_conf = kutu[4]
 
-
         if surucu_conf is not None and not kemer_var:
+            self._kemer_ihlal_ardisik += 1
+        else:
+            self._kemer_ihlal_ardisik = 0
+
+        if self._kemer_ihlal_ardisik >= self.KEMER_IHLAL_MIN_ARDISIK:
             observations.append(
                 Observation(
                     kind="event",
