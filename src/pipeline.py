@@ -60,7 +60,6 @@ class Pipeline:
             if regions["arac"] is None and regions["on_cam"] is None:
                 continue
 
-            # --- slalom icin arac yatay konumunu biriktir ---
             box = regions.get("arac_box")
             if box is not None:
                 x1, y1, x2, y2 = box
@@ -74,7 +73,6 @@ class Pipeline:
                         os.path.join(self.debug_dir, "arac_crops", f"frame_{frame_idx:06d}_{t:.1f}s.png"),
                         regions["arac"],
                     )
-
                 if regions["on_cam"] is not None:
                     save_debug_image(
                         os.path.join(self.debug_dir, "on_cam_crops", f"frame_{frame_idx:06d}_{t:.1f}s.png"),
@@ -93,6 +91,17 @@ class Pipeline:
 
                 except Exception as e:
                     print(f"[UYARI] {module.name} modulu {t:.1f}s karesinde hata verdi: {e}")
+
+        # --- video bitti: modullerin finalize'ini cagir (or. kemer karari) ---
+        # Bazi moduller (on_cam kemer mantigi) karari kare-kare degil, video
+        # BUTUNUNE bakarak verir. finalize() bu geciktirilmis karari uretir.
+        # hasattr kontrolu: finalize'i olmayan moduller (color/plate/vehicle) atlanir.
+        for module in self.modules:
+            if hasattr(module, "finalize"):
+                try:
+                    observations.extend(module.finalize())
+                except Exception as e:
+                    print(f"[UYARI] {module.name} finalize hata verdi: {e}")
 
         # --- video bitti: yorunge uzerinden slalom analizi (tek event) ---
         try:
