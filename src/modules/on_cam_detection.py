@@ -107,7 +107,7 @@ class OnCamDetectionModule(BaseModule):
         # --- KOLTUK: sayim etiketleri (kare-basina) ---
         s_conf = None
         if yuz_kutulari:
-            etiketler = assign_seats(yuz_kutulari, frame_w=w, direksiyon_tarafi=self.DIREKSIYON_TARAFI)
+            etiketler = assign_seats(yuz_kutulari,frame_w=w,frame_h=h,direksiyon_tarafi=self.DIREKSIYON_TARAFI,)
             # yolcu etiketleri icin temsili guven: en buyuk yuz kutusunun guveni
             temsili_conf = max(k[4] for k in yuz_kutulari)
             for etiket in etiketler:
