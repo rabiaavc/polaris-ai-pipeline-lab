@@ -30,6 +30,9 @@ class OnCamDetectionModule(BaseModule):
     KEMER_GORULME_ESIGI = 0.35
     KEMER_MIN_GORULME = 1
 
+    # Yalnızca yolcu yüzü sınıfı için kullanılacak düşük eşik.
+    YUZ_CONF_ESIGI = 0.10
+
     KAT = {
         "arkaya_bakma": "sofor_eylemi",
         "esneme": "sofor_eylemi",
@@ -59,6 +62,8 @@ class OnCamDetectionModule(BaseModule):
             )
 
         self.detector = YOLO(detector_path)
+
+        # Diğer sınıfların mevcut eşiği.
         self.conf = conf
 
         # Kemer için video boyunca tutulan durumlar.
@@ -72,7 +77,7 @@ class OnCamDetectionModule(BaseModule):
             hit_window=1.5,
             memory_seconds=5.0,
             single_wait_seconds=1.5,
-            min_conf=self.conf,
+            min_conf=self.YUZ_CONF_ESIGI,
             match_distance=0.18,
             separate_distance=0.25,
             strong_single_conf=0.65,
@@ -87,35 +92,79 @@ class OnCamDetectionModule(BaseModule):
         observations = []
         h, w = crop.shape[:2]
 
+        # YOLO bütün sınıfları 0.10 eşikten itibaren döndürür.
+        # Sınıf bazlı filtreleme aşağıda yapılır.
         result = self.detector(
             crop,
-            conf=self.conf,
+            conf=self.YUZ_CONF_ESIGI,
             verbose=False,
         )[0]
 
-        yuz_kutulari = []
+        # 0.10 ve üzeri yüzler yalnızca arka yolcu x-track için.
+        yuz_kutulari_xtrack = []
+
+        # 0.25 ve üzeri yüzler ön yolcu ve sürücü işlemleri için.
+        yuz_kutulari_normal = []
+
         kemer_var = False
         kemer_conf_bu_kare = 0.0
 
         for box in result.boxes:
-            raw_label = get_model_name(self.detector, int(box.cls))
+            raw_label = get_model_name(
+                self.detector,
+                int(box.cls),
+            )
+
             label = self.normalize_label(raw_label)
-            conf = float(box.conf)
+            confidence = float(box.conf)
 
             if label == self.YUZ_LABEL:
-                x1, y1, x2, y2 = map(float, box.xyxy[0])
-                yuz_kutulari.append((x1, y1, x2, y2, conf))
+                if confidence < self.YUZ_CONF_ESIGI:
+                    continue
+
+                x1, y1, x2, y2 = map(
+                    float,
+                    box.xyxy[0],
+                )
+
+                yuz_kutusu = (
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    confidence,
+                )
+
+                # Düşük confidence yüzler x-track sistemine girer.
+                yuz_kutulari_xtrack.append(yuz_kutusu)
+
+                # Ön yolcu ve sürücü tarafında eski eşik korunur.
+                if confidence >= self.conf:
+                    yuz_kutulari_normal.append(yuz_kutusu)
+
                 continue
 
             if label == self.KEMER_LABEL:
+                # Kemer tarafında eski 0.25 eşik korunur.
+                if confidence < self.conf:
+                    continue
+
                 kemer_var = True
-                kemer_conf_bu_kare = max(kemer_conf_bu_kare, conf)
+                kemer_conf_bu_kare = max(
+                    kemer_conf_bu_kare,
+                    confidence,
+                )
+                continue
+
+            # Sürücü eylemleri ve nesneler 0.25'te kalır.
+            if confidence < self.conf:
                 continue
 
             if label in self.SKIP_LABELS:
                 continue
 
             kategori = self.KAT.get(label)
+
             if kategori is None:
                 continue
 
@@ -124,31 +173,49 @@ class OnCamDetectionModule(BaseModule):
                     kind="event",
                     key=kategori,
                     value=label,
-                    confidence=conf,
+                    confidence=confidence,
                     t=t,
                 )
             )
 
         # Kemer sinyalini video boyunca biriktir.
         if kemer_var:
-            self._kemer_tum_conflar.append((t, kemer_conf_bu_kare))
+            self._kemer_tum_conflar.append(
+                (
+                    t,
+                    kemer_conf_bu_kare,
+                )
+            )
 
         if (
             kemer_var
-            and kemer_conf_bu_kare >= self.KEMER_GORULME_ESIGI
+            and kemer_conf_bu_kare
+            >= self.KEMER_GORULME_ESIGI
         ):
             self._kemer_net_gorulme += 1
 
-        seat_info = analyze_seats(
-            boxes=yuz_kutulari,
+        # 0.10 ve üzeri yüzler yalnızca arka yolcu takibi için.
+        xtrack_seat_info = analyze_seats(
+            boxes=yuz_kutulari_xtrack,
             frame_w=w,
             frame_h=h,
             direksiyon_tarafi=self.DIREKSIYON_TARAFI,
         )
 
-        # Ön yolcu kare bazlı kalır.
-        if seat_info["on_yolcu"]:
-            on_yolcu_conf = seat_info["on_yolcu_conf"]
+        # 0.25 ve üzeri yüzler ön yolcu ve sürücü için.
+        normal_seat_info = analyze_seats(
+            boxes=yuz_kutulari_normal,
+            frame_w=w,
+            frame_h=h,
+            direksiyon_tarafi=self.DIREKSIYON_TARAFI,
+        )
+
+        # Ön yolcu kare bazlı ve 0.25 eşikte kalır.
+        if normal_seat_info["on_yolcu"]:
+            on_yolcu_conf = normal_seat_info[
+                "on_yolcu_conf"
+            ]
+
             if on_yolcu_conf is not None:
                 observations.append(
                     Observation(
@@ -160,20 +227,24 @@ class OnCamDetectionModule(BaseModule):
                     )
                 )
 
-        # Arka yolcular farklı karelerde x-konumuyla takip edilir.
+        # Arka yolcular 0.10 ve üzeri yüzlerle takip edilir.
         arka_label, arka_conf = self._arka_sayac.update(
             t=t,
-            rear_candidates=seat_info["arka_adaylari"],
+            rear_candidates=xtrack_seat_info[
+                "arka_adaylari"
+            ],
         )
 
-        if seat_info["arka_adaylari"]:
+        if xtrack_seat_info["arka_adaylari"]:
             aday_ozeti = [
                 (
                     round(candidate["x_norm"], 3),
                     round(candidate["confidence"], 3),
                 )
-                for candidate in seat_info["arka_adaylari"]
+                for candidate
+                in xtrack_seat_info["arka_adaylari"]
             ]
+
             print(
                 f"[ARKA X DEBUG] t={t:.2f} | "
                 f"adaylar={aday_ozeti} | "
@@ -181,7 +252,10 @@ class OnCamDetectionModule(BaseModule):
                 f"sonuc={arka_label}"
             )
 
-        if arka_label is not None and arka_conf is not None:
+        if (
+            arka_label is not None
+            and arka_conf is not None
+        ):
             observations.append(
                 Observation(
                     kind="event",
@@ -192,24 +266,33 @@ class OnCamDetectionModule(BaseModule):
                 )
             )
 
-        # Kemer akışını değiştirmemek için mevcut sürücü güveni korunur.
+        # Kemer akışında eski 0.25 yüzleri kullanılır.
         s_conf = None
-        if yuz_kutulari:
+
+        if yuz_kutulari_normal:
             s_conf = surucu_conf(
-                yuz_kutulari,
+                yuz_kutulari_normal,
                 frame_w=w,
                 direksiyon_tarafi=self.DIREKSIYON_TARAFI,
             )
 
         if s_conf is not None and not kemer_var:
-            self._ihlal_adaylari.append((t, s_conf))
+            self._ihlal_adaylari.append(
+                (
+                    t,
+                    s_conf,
+                )
+            )
 
         return observations
 
     def finalize(self):
         """Video sonunda kemer adayları için mevcut kararı uygular."""
 
-        confs = [confidence for _, confidence in self._kemer_tum_conflar]
+        confs = [
+            confidence
+            for _, confidence in self._kemer_tum_conflar
+        ]
 
         print(
             "[KEMER DEBUG] "
@@ -217,11 +300,16 @@ class OnCamDetectionModule(BaseModule):
         )
 
         if confs:
-            confs_sorted = sorted(confs, reverse=True)
+            confs_sorted = sorted(
+                confs,
+                reverse=True,
+            )
+
             print(
                 "[KEMER DEBUG] En yuksek 10 conf: "
                 f"{[round(c, 3) for c in confs_sorted[:10]]}"
             )
+
             print(
                 "[KEMER DEBUG] "
                 f"max={max(confs):.3f} "
@@ -229,8 +317,18 @@ class OnCamDetectionModule(BaseModule):
                 f"min={min(confs):.3f}"
             )
 
-            for esik in [0.30, 0.40, 0.50, 0.60]:
-                sayi = sum(1 for confidence in confs if confidence >= esik)
+            for esik in [
+                0.30,
+                0.40,
+                0.50,
+                0.60,
+            ]:
+                sayi = sum(
+                    1
+                    for confidence in confs
+                    if confidence >= esik
+                )
+
                 print(
                     "[KEMER DEBUG] "
                     f"conf>={esik}: {sayi} kare"
@@ -238,17 +336,21 @@ class OnCamDetectionModule(BaseModule):
 
         print(
             "[KEMER DEBUG] "
-            f"Ihlal adayi sayisi: {len(self._ihlal_adaylari)}"
+            f"Ihlal adayi sayisi: "
+            f"{len(self._ihlal_adaylari)}"
         )
+
         print(
             "[KEMER DEBUG] "
-            f"KEMER_GORULME_ESIGI={self.KEMER_GORULME_ESIGI}, "
+            f"KEMER_GORULME_ESIGI="
+            f"{self.KEMER_GORULME_ESIGI}, "
             f"net gorulme={self._kemer_net_gorulme}, "
             f"MIN={self.KEMER_MIN_GORULME}"
         )
 
         surucu_kemer_takiyor = (
-            self._kemer_net_gorulme >= self.KEMER_MIN_GORULME
+            self._kemer_net_gorulme
+            >= self.KEMER_MIN_GORULME
         )
 
         if surucu_kemer_takiyor:
@@ -259,8 +361,8 @@ class OnCamDetectionModule(BaseModule):
                 kind="event",
                 key="sofor_eylemi",
                 value="emniyet_kemeri_ihlali",
-                confidence=conf,
+                confidence=confidence,
                 t=t,
             )
-            for t, conf in self._ihlal_adaylari
+            for t, confidence in self._ihlal_adaylari
         ]
