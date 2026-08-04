@@ -265,6 +265,13 @@ class OnCamDetectionModule(BaseModule):
             frame_h=h,
             direksiyon_tarafi=self.DIREKSIYON_TARAFI,
         )
+        if seat_info["arka_adaylari"]:
+                print(
+            f"[ARKA DEBUG] "
+            f"t={t:.2f} | "
+            f"adaylar={seat_info['arka_adaylari']} | "
+            f"kutular={[(round((b[0] + b[2]) / 2, 1), round(b[4], 3)) for b in yuz_kutulari]}"
+    )
 
         # -----------------------------------------------------
         # Ön yolcu
