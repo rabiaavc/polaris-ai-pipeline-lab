@@ -1,33 +1,33 @@
 """
-seat_position.py — Konumla doğrulanmış yolcu sayımı
-===================================================
+seat_position.py — Zamansal yolcu sayımı için koltuk analizi
+============================================================
 
-Yarışma etiketlerinin anlamı:
-  - arka_koltuk_1 = arka koltukta 1 yolcu
-  - arka_koltuk_2 = arka koltukta 2 yolcu
+Yarışma etiketleri:
   - on_koltuk     = sürücü dışında ön yolcu var
+  - arka_koltuk_1 = arka koltukta 1 yolcu var
+  - arka_koltuk_2 = arka koltukta 2 yolcu var
 
-Çalışma mantığı:
-  1. Yüzler bounding box büyüklüğüne göre ön/arka ayrılır.
-  2. Direksiyon tarafına göre sürücü belirlenir.
-  3. Sürücü yolcu sayımından çıkarılır.
-  4. Ön ve arka yolcular sayılarak yarışma etiketi üretilir.
-  5. Yalnızca tek yüz görüldüğünde, yüzün tüm görüntüye oranı
-     kullanılarak ön/arka kararı verilir.
+Önemli fark:
+  Bu dosya arka_koltuk_1 / arka_koltuk_2 sonucunu yalnızca
+  tek kareden üretmez.
 
-KAMERA:
-  Sürücü görüntüde SAĞDA:
-  direksiyon_tarafi = "sag"
+  Önce fiziksel kanıt üretir:
+    - arka_sol
+    - arka_sag
+
+  Sonra RearSeatTemporalCounter bu bölgeleri zaman boyunca
+  hatırlayarak kişi sayısını oluşturur.
 """
 
-from typing import List, Optional, Tuple
+from collections import deque
+from typing import Deque, Dict, List, Optional, Tuple
 
 
 Box = Tuple[float, float, float, float, float]
 
 
 def _merkez_x(box: Box) -> float:
-    """Bounding box'ın yatay merkezini döndürür."""
+    """Bounding box yatay merkezini döndürür."""
     return (box[0] + box[2]) / 2.0
 
 
@@ -39,70 +39,101 @@ def _alan(box: Box) -> float:
     return genislik * yukseklik
 
 
-def assign_seats(
+def _arka_bolge(box: Box, frame_w: int) -> str:
+    """
+    Arka yüzün fiziksel olarak görüntünün hangi tarafında
+    olduğunu belirler.
+
+    Bunlar yarışma etiketi değildir.
+    Yalnızca geçici iç durumdur.
+    """
+    merkez_x = _merkez_x(box)
+
+    if merkez_x < frame_w / 2.0:
+        return "sol"
+
+    return "sag"
+
+
+def analyze_seats(
     boxes: List[Box],
     frame_w: int,
-    frame_h: int,
+    frame_h: Optional[int] = None,
     direksiyon_tarafi: str = "sag",
     on_arka_oran: float = 0.55,
     on_min_alan_orani: float = 0.02,
-) -> List[str]:
+) -> Dict:
     """
-    Bu karede raporlanacak yolcu etiketlerini döndürür.
+    Bir karedeki yüzleri analiz eder.
 
-    Örnek çıktılar:
-      []                              -> yalnızca sürücü
-      ["on_koltuk"]                   -> sürücü + ön yolcu
-      ["arka_koltuk_1"]               -> bir arka yolcu
-      ["arka_koltuk_2"]               -> iki arka yolcu
-      ["on_koltuk", "arka_koltuk_2"]  -> ön yolcu + iki arka yolcu
+    Dönen yapı örneği:
+
+    {
+        "on_yolcu": True,
+        "on_yolcu_conf": 0.85,
+        "arka_adaylari": {
+            "sol": 0.78,
+            "sag": 0.82,
+        },
+        "arka_kutu_sayisi": 2,
+        "surucu_conf": 0.94,
+    }
+
+    arka_adaylari doğrudan yarışma sonucu değildir.
+    Zamansal sayaca gönderilecek fiziksel kanıttır.
     """
+
+    result = {
+        "on_yolcu": False,
+        "on_yolcu_conf": None,
+        "arka_adaylari": {},
+        "arka_kutu_sayisi": 0,
+        "surucu_conf": None,
+    }
 
     n = len(boxes)
 
     if n == 0:
-        return []
+        return result
+
+    alanlar = [_alan(box) for box in boxes]
+    merkezler = [_merkez_x(box) for box in boxes]
 
     # ---------------------------------------------------------
-    # ÖZEL DURUM: Yalnızca tek yüz tespit edildi
+    # TEK YÜZ
     # ---------------------------------------------------------
-    # Tek yüz olduğunda başka bir yüzle göreli büyüklük
-    # karşılaştırması yapılamaz. Bu nedenle yüzün tüm görüntü
-    # içinde kapladığı alan kullanılır.
-    if n == 1:
+    # Tek yüz görüldüğünde başka yüzlerle büyüklük
+    # karşılaştırması yapılamaz.
+    #
+    # Küçük tek yüz hemen arka_koltuk_1 yapılmaz.
+    # Yalnızca zamansal sayaca "arka bölge adayı" gönderilir.
+    if n == 1 and frame_h is not None:
         goruntu_alani = max(
             1.0,
             float(frame_w) * float(frame_h),
         )
 
-        yuz_alan_orani = _alan(boxes[0]) / goruntu_alani
+        yuz_alan_orani = alanlar[0] / goruntu_alani
 
-        # Büyük yüz ön sıradadır ve sürücü kabul edilir.
-        # Sürücü yolcu olmadığı için etiket üretilmez.
-        if yuz_alan_orani >= on_min_alan_orani:
-            return []
+        if yuz_alan_orani < on_min_alan_orani:
+            bolge = _arka_bolge(boxes[0], frame_w)
 
-        # Küçük yüz arka sıradaki tek yolcu kabul edilir.
-        return ["arka_koltuk_1"]
+            result["arka_adaylari"][bolge] = float(boxes[0][4])
+            result["arka_kutu_sayisi"] = 1
+
+            return result
+
+        # Büyük tek yüz sürücü kabul edilir.
+        result["surucu_conf"] = float(boxes[0][4])
+
+        return result
 
     # ---------------------------------------------------------
-    # BİRDEN FAZLA YÜZ: Geometrik ön/arka ayrımı
+    # BİRDEN FAZLA YÜZ: ÖN / ARKA AYRIMI
     # ---------------------------------------------------------
     idx = list(range(n))
-
-    alanlar = [
-        _alan(boxes[i])
-        for i in idx
-    ]
-
-    merkezler = [
-        _merkez_x(boxes[i])
-        for i in idx
-    ]
-
     max_alan = max(alanlar) if max(alanlar) > 0 else 1.0
 
-    # Büyük yüzler ön, küçük yüzler arka kabul edilir.
     on_idx = [
         i
         for i in idx
@@ -115,11 +146,7 @@ def assign_seats(
         if i not in on_idx
     ]
 
-    # Ön sırada en fazla iki kişi olabilir:
-    # sürücü + ön yolcu.
-    #
-    # Daha fazla büyük kutu varsa en büyük iki kutu ön sırada
-    # bırakılır, diğerleri arka adaylarına aktarılır.
+    # Ön sırada en fazla sürücü ve bir ön yolcu bulunur.
     if len(on_idx) > 2:
         on_sirali = sorted(
             on_idx,
@@ -131,9 +158,9 @@ def assign_seats(
         on_idx = on_sirali[:2]
 
     # ---------------------------------------------------------
-    # Sürücüyü belirle
+    # SÜRÜCÜ
     # ---------------------------------------------------------
-    surucu_idx: Optional[int] = None
+    surucu_idx = None
 
     if on_idx:
         if direksiyon_tarafi == "sag":
@@ -147,37 +174,89 @@ def assign_seats(
                 key=lambda i: merkezler[i],
             )
 
-    labels: List[str] = []
+        result["surucu_conf"] = float(
+            boxes[surucu_idx][4]
+        )
 
     # ---------------------------------------------------------
-    # Ön yolcu sayımı
+    # ÖN YOLCU
     # ---------------------------------------------------------
-    # Sürücü ön sıradaki kişi sayımından çıkarılır.
-    on_yolcu_sayisi = len(
-        [
-            i
-            for i in on_idx
-            if i != surucu_idx
-        ]
+    on_yolcu_idx = [
+        i
+        for i in on_idx
+        if i != surucu_idx
+    ]
+
+    if on_yolcu_idx:
+        result["on_yolcu"] = True
+        result["on_yolcu_conf"] = max(
+            float(boxes[i][4])
+            for i in on_yolcu_idx
+        )
+
+    # ---------------------------------------------------------
+    # ARKA FİZİKSEL BÖLGELER
+    # ---------------------------------------------------------
+    result["arka_kutu_sayisi"] = len(arka_idx)
+
+    for i in arka_idx:
+        bolge = _arka_bolge(
+            boxes[i],
+            frame_w,
+        )
+
+        conf = float(boxes[i][4])
+
+        # Aynı bölgede birden fazla kutu oluşursa
+        # en güvenli olanı kullan.
+        eski_conf = result["arka_adaylari"].get(
+            bolge,
+            0.0,
+        )
+
+        result["arka_adaylari"][bolge] = max(
+            eski_conf,
+            conf,
+        )
+
+    return result
+
+
+def assign_seats(
+    boxes: List[Box],
+    frame_w: int,
+    direksiyon_tarafi: str = "sag",
+    on_arka_oran: float = 0.55,
+) -> List[str]:
+    """
+    Eski çağrılarla uyumluluk için kare bazlı sayım.
+
+    Yeni OnCamDetectionModule bu fonksiyonu kullanmayacak.
+    Zamansal sayım için analyze_seats kullanılacak.
+    """
+
+    seat_info = analyze_seats(
+        boxes=boxes,
+        frame_w=frame_w,
+        frame_h=None,
+        direksiyon_tarafi=direksiyon_tarafi,
+        on_arka_oran=on_arka_oran,
     )
 
-    if on_yolcu_sayisi >= 1:
+    labels = []
+
+    if seat_info["on_yolcu"]:
         labels.append("on_koltuk")
 
-    # ---------------------------------------------------------
-    # Arka yolcu sayımı
-    # ---------------------------------------------------------
-    # Yarışma şemasında arka_koltuk_3 bulunmadığı için
-    # en fazla iki arka yolcu raporlanır.
-    arka_yolcu_sayisi = min(
-        len(arka_idx),
+    arka_sayisi = min(
+        int(seat_info["arka_kutu_sayisi"]),
         2,
     )
 
-    if arka_yolcu_sayisi == 1:
+    if arka_sayisi == 1:
         labels.append("arka_koltuk_1")
 
-    elif arka_yolcu_sayisi >= 2:
+    elif arka_sayisi >= 2:
         labels.append("arka_koltuk_2")
 
     return labels
@@ -190,12 +269,8 @@ def surucu_conf(
     on_arka_oran: float = 0.55,
 ) -> Optional[float]:
     """
-    Bu karede sürücü tespit edildiyse güven skorunu döndürür.
-
-    Sürücü bulunamazsa None döndürür.
-
-    Bu fonksiyon mevcut kemer deneyinin davranışını değiştirmemek
-    için arkadaşının sürümündeki mantıkla korunmuştur.
+    Mevcut kemer deneyinin davranışını değiştirmemek için
+    arkadaşının sürücü bulma mantığını korur.
     """
 
     n = len(boxes)
@@ -204,16 +279,8 @@ def surucu_conf(
         return None
 
     idx = list(range(n))
-
-    alanlar = [
-        _alan(boxes[i])
-        for i in idx
-    ]
-
-    merkezler = [
-        _merkez_x(boxes[i])
-        for i in idx
-    ]
+    alanlar = [_alan(boxes[i]) for i in idx]
+    merkezler = [_merkez_x(boxes[i]) for i in idx]
 
     max_alan = max(alanlar) if max(alanlar) > 0 else 1.0
 
@@ -247,60 +314,205 @@ def surucu_conf(
     return float(boxes[surucu_idx][4])
 
 
+class RearSeatTemporalCounter:
+    """
+    Arka-sol ve arka-sağ bölgelerini zaman içinde hatırlar.
+
+    Kurallar:
+      1. Bir bölge tek karede görülünce hemen kabul edilmez.
+      2. hit_window içinde min_hits kez görülmesi gerekir.
+      3. Onaylanan bölge memory_seconds boyunca hatırlanır.
+      4. İki farklı bölge onaylıysa arka_koltuk_2 üretilir.
+      5. Yalnız bir bölge varsa kısa süre ikinci kişi beklenir.
+    """
+
+    REGIONS = ("sol", "sag")
+
+    def __init__(
+        self,
+        min_hits: int = 2,
+        hit_window: float = 1.5,
+        memory_seconds: float = 5.0,
+        single_wait_seconds: float = 1.5,
+        min_conf: float = 0.25,
+    ):
+        self.min_hits = min_hits
+        self.hit_window = hit_window
+        self.memory_seconds = memory_seconds
+        self.single_wait_seconds = single_wait_seconds
+        self.min_conf = min_conf
+
+        self._hits: Dict[
+            str,
+            Deque[Tuple[float, float]],
+        ] = {
+            "sol": deque(),
+            "sag": deque(),
+        }
+
+        self._confirmed_until = {
+            "sol": -1.0,
+            "sag": -1.0,
+        }
+
+        self._confirmed_since = {
+            "sol": None,
+            "sag": None,
+        }
+
+        self._confirmed_conf = {
+            "sol": 0.0,
+            "sag": 0.0,
+        }
+
+    def _remove_old_hits(
+        self,
+        region: str,
+        t: float,
+    ) -> None:
+        while self._hits[region]:
+            hit_t, _ = self._hits[region][0]
+
+            if t - hit_t <= self.hit_window:
+                break
+
+            self._hits[region].popleft()
+
+    def reset(self) -> None:
+        """Yeni video veya yeni sahne için hafızayı temizler."""
+        for region in self.REGIONS:
+            self._hits[region].clear()
+            self._confirmed_until[region] = -1.0
+            self._confirmed_since[region] = None
+            self._confirmed_conf[region] = 0.0
+
+    def update(
+        self,
+        t: float,
+        rear_candidates: Dict[str, float],
+    ) -> Tuple[Optional[str], Optional[float]]:
+        """
+        Bu karede görülen arka bölgeleri hafızaya ekler.
+
+        Dönen değer:
+          (None, None)
+          ("arka_koltuk_1", confidence)
+          ("arka_koltuk_2", confidence)
+        """
+
+        # Eski tekil tespitleri temizle.
+        for region in self.REGIONS:
+            self._remove_old_hits(region, t)
+
+        # Bu karede aynı bölgeden yalnızca en iyi confidence gelir.
+        for region, confidence in rear_candidates.items():
+            if region not in self.REGIONS:
+                continue
+
+            confidence = float(confidence)
+
+            if confidence < self.min_conf:
+                continue
+
+            self._hits[region].append(
+                (float(t), confidence)
+            )
+
+            self._remove_old_hits(region, t)
+
+            # Aynı bölge yeterli sayıda görülünce onayla.
+            if len(self._hits[region]) >= self.min_hits:
+                was_active = (
+                    self._confirmed_until[region] >= t
+                )
+
+                if not was_active:
+                    # Bölgenin ilk doğrulanmış serisinin başlangıcı.
+                    self._confirmed_since[region] = (
+                        self._hits[region][0][0]
+                    )
+
+                self._confirmed_until[region] = (
+                    t + self.memory_seconds
+                )
+
+                self._confirmed_conf[region] = max(
+                    conf
+                    for _, conf in self._hits[region]
+                )
+
+        # Süresi biten bölgeleri pasif hale getir.
+        for region in self.REGIONS:
+            if self._confirmed_until[region] < t:
+                self._confirmed_since[region] = None
+                self._confirmed_conf[region] = 0.0
+
+        active_regions = [
+            region
+            for region in self.REGIONS
+            if self._confirmed_until[region] >= t
+        ]
+
+        # İki farklı fiziksel arka bölge zaman içinde doğrulandı.
+        if len(active_regions) >= 2:
+            confidence = min(
+                self._confirmed_conf[region]
+                for region in active_regions
+            )
+
+            return "arka_koltuk_2", confidence
+
+        # Yalnızca bir arka bölge doğrulandı.
+        if len(active_regions) == 1:
+            region = active_regions[0]
+            confirmed_since = self._confirmed_since[region]
+
+            # İkinci kişinin biraz sonra görünme ihtimali için
+            # arka_koltuk_1 hemen üretilmez.
+            if (
+                confirmed_since is not None
+                and t - confirmed_since
+                >= self.single_wait_seconds
+            ):
+                return (
+                    "arka_koltuk_1",
+                    self._confirmed_conf[region],
+                )
+
+        return None, None
+
+
 if __name__ == "__main__":
-    W, H = 1280, 720
+    counter = RearSeatTemporalCounter(
+        min_hits=2,
+        hit_window=1.5,
+        memory_seconds=5.0,
+        single_wait_seconds=1.5,
+    )
 
-    tests = {
-        "sadece surucu": [
-            (900, 200, 1050, 400, 0.95),
-        ],
+    test_sequence = [
+        # Sol arka kişi iki kez görülüyor ve doğrulanıyor.
+        (5.00, {"sol": 0.80}),
+        (5.25, {"sol": 0.82}),
 
-        "surucu + on yolcu": [
-            (900, 200, 1050, 400, 0.95),
-            (500, 210, 640, 410, 0.93),
-        ],
+        # Kısa süre hiç kimse görünmüyor.
+        (5.50, {}),
+        (6.00, {}),
 
-        "surucu + arkada 1": [
-            (900, 200, 1050, 400, 0.95),
-            (560, 150, 630, 250, 0.78),
-        ],
+        # İkinci kişi daha sonra sağda görülüyor.
+        (6.50, {"sag": 0.78}),
+        (6.75, {"sag": 0.81}),
+        (7.00, {}),
+    ]
 
-        "surucu + arkada 2": [
-            (900, 200, 1050, 400, 0.95),
-            (560, 150, 630, 250, 0.78),
-            (850, 150, 930, 250, 0.80),
-        ],
-
-        "surucu + on + arka 2": [
-            (900, 200, 1050, 400, 0.95),
-            (500, 210, 640, 410, 0.93),
-            (560, 150, 630, 250, 0.78),
-            (850, 150, 930, 250, 0.80),
-        ],
-
-        "arkada 3 aday": [
-            (900, 200, 1050, 400, 0.95),
-            (560, 150, 630, 250, 0.78),
-            (700, 150, 770, 250, 0.75),
-            (850, 150, 930, 250, 0.80),
-        ],
-
-        # Hibrit yaklaşım için özel testler
-        "tek buyuk yuz": [
-            (900, 200, 1050, 400, 0.95),
-        ],
-
-        "tek kucuk yuz": [
-            (850, 150, 910, 240, 0.80),
-        ],
-    }
-
-    for ad, test_boxes in tests.items():
-        sonuc = assign_seats(
-            test_boxes,
-            frame_w=W,
-            frame_h=H,
-            direksiyon_tarafi="sag",
+    for t, candidates in test_sequence:
+        label, confidence = counter.update(
+            t=t,
+            rear_candidates=candidates,
         )
 
-        print(f"{ad:25s} -> {sonuc}")
+        print(
+            f"{t:>5.2f} | "
+            f"{str(candidates):<30} | "
+            f"{label} | {confidence}"
+        )
